@@ -1,10 +1,13 @@
 [package]
-name = "afc_finder"
+name = "afc-finder-turbo"
 version = "0.1.5"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
-idevice = { version = "0.1.50", features = [
+sha2 = "0.10"
+tempfile = "3"
+idevice = { version = "=0.1.68", features = [
   "crashreportcopymobile",
   "usbmuxd",
   "installation_proxy",
@@ -28,11 +31,11 @@ tokio = { version = "1.45", features = ["full"] }
 plist = { version = "1.7" }
 log = { version = "0.4" }
 uuid = { version = "1.16", features = ["v4"] }
-mdns = { version = "3" }
 futures-util = { version = "0.3" }
 
-[build-dependencies]
-reqwest = { version = "0.12", features = ["blocking"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

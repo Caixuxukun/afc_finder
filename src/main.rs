@@ -1,26 +1,16 @@
 // Jackson Coxson
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
 
-use std::{
-    collections::{HashMap, VecDeque},
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
-
-use futures_util::future::join_all;
-
+mod turbo;
 use egui::{Color32, ComboBox, TextEdit};
 use log::error;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::{
-        Notify,
-        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-    },
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::{Path, PathBuf},
+    sync::Arc,
 };
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use turbo::{Job, Options};
 
 use idevice::{
     IdeviceError, IdeviceService,
@@ -34,8 +24,47 @@ use idevice::{
 };
 use rfd::FileDialog;
 
+// Release builds have no console. Keep the most recent Rust panic locally so
+// that an unexpected window exit can be distinguished from a transport error.
+fn install_panic_log() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        if let Ok(mut file) =
+            std::fs::File::create(std::env::temp_dir().join("AFC-Finder-Turbo-last-panic.txt"))
+        {
+            let _ = writeln!(
+                file,
+                "AFC Finder Turbo {} · {:?} · {}",
+                env!("CARGO_PKG_VERSION"),
+                std::time::SystemTime::now(),
+                info
+            );
+        }
+        previous(info);
+    }));
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    const NAME: &str = "Noto Sans CJK SC";
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        NAME.into(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/NotoSansCJKsc-Regular.otf"))
+            .into(),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push(NAME.into());
+    }
+    ctx.set_fonts(fonts);
+}
+
 fn main() {
-    egui_logger::builder().init().unwrap();
+    install_panic_log();
+    egui_logger::builder()
+        .max_level(log::LevelFilter::Info)
+        .init()
+        .unwrap();
     let (gui_sender, gui_recv) = unbounded_channel();
     let (idevice_sender, mut idevice_receiver) = unbounded_channel();
     let (afc_sender, mut afc_receiver) = unbounded_channel();
@@ -87,12 +116,14 @@ fn main() {
                                         continue;
                                     }
                                 };
-                                let values = lc.get_value(None, None).await.unwrap();
+                                let Ok(values) = lc.get_value(None, None).await else {
+                                    error!("Device information unavailable; unlock the device and refresh.");continue;
+                                };
                                 let device_name = values
                                     .as_dictionary()
                                     .and_then(|x| x.get("DeviceName"))
                                     .and_then(|x| x.as_string())
-                                    .unwrap()
+                                    .unwrap_or("Apple device")
                                     .to_string();
                                 selections.insert(device_name, dev);
                             }
@@ -118,14 +149,12 @@ fn main() {
         let mut afc_client: Option<AfcClient> = None;
         // How we connected, so folder transfers can open extra connections
         let mut connection: Option<(Arc<UsbmuxdProvider>, AfcMode)> = None;
-        let mut transfers: Vec<tokio::task::AbortHandle> = Vec::new();
 
         while let Some(command) = afc_receiver.recv().await {
             match command {
                 AfcCommands::Connect(dev, afc_mode) => {
-                    for t in transfers.drain(..) {
-                        t.abort();
-                    }
+                    afc_client = None;
+                    connection = None;
                     let provider = Arc::new(dev.to_provider(UsbmuxdAddr::default(), "afc_gui"));
                     match connect_afc(&provider, &afc_mode).await {
                         Ok(client) => {
@@ -152,7 +181,7 @@ fn main() {
                                 let mut detailed_items = Vec::new();
                                 // Iterate and get info for each item
                                 for item in items {
-                                    if item == "." || item == ".." {
+                                    if !turbo::safe_name(&item) {
                                         continue;
                                     }
                                     // We need the full path to get info
@@ -182,75 +211,26 @@ fn main() {
                             .unwrap();
                     }
                 }
-                AfcCommands::DownloadFile(remote_path, local_path) => {
-                    if let Some(client) = &mut afc_client {
-                        let sender = gui_sender_afc.clone();
-                        let status = async {
-                            let file_info = client.get_file_info(&remote_path).await?;
-                            download_file(client, &remote_path, &local_path, |transferred| {
-                                let _ = sender.send(GuiCommands::Afc(
-                                    GuiAfcCommands::DownloadProgress(
-                                        remote_path.clone(),
-                                        transferred,
-                                        file_info.size,
-                                    ),
-                                ));
-                            })
-                            .await
-                        }
-                        .await;
-
-                        let msg = match status {
-                            Ok(_) => Ok(format!(
-                                "Downloaded {} to {}",
-                                Path::new(&remote_path)
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy(),
-                                local_path.display()
-                            )),
-                            Err(e) => Err(e.to_string()),
-                        };
-
-                        // Send final status (success or error)
-                        // This will implicitly clear the progress bar in the UI
-                        gui_sender_afc
-                            .send(GuiCommands::Afc(GuiAfcCommands::OperationStatus(msg)))
-                            .unwrap(); // Or handle error
-                    }
-                }
-                AfcCommands::UploadFile(local_path, remote_path) => {
-                    if let Some(client) = &mut afc_client {
-                        let sender = gui_sender_afc.clone();
-                        let status = async {
-                            let local_file_size =
-                                tokio::fs::metadata(&local_path).await?.len() as usize;
-                            upload_file(client, &local_path, &remote_path, |transferred| {
-                                let _ =
-                                    sender.send(GuiCommands::Afc(GuiAfcCommands::UploadProgress(
-                                        remote_path.clone(),
-                                        transferred,
-                                        local_file_size,
-                                    )));
-                            })
-                            .await
-                        }
-                        .await;
-
-                        let msg = match status {
-                            Ok(_) => Ok(format!(
-                                "Uploaded {} to {}",
-                                local_path.file_name().unwrap().to_string_lossy(),
-                                remote_path
-                            )),
-                            Err(e) => Err(e.to_string()),
-                        };
-
-                        // Send final status (success or error)
-                        // This will implicitly clear the progress bar in the UI
-                        gui_sender_afc
-                            .send(GuiCommands::Afc(GuiAfcCommands::OperationStatus(msg)))
-                            .unwrap(); // Or handle error
+                AfcCommands::Transfer(jobs, options) => {
+                    if let Some((provider, mode)) = &connection {
+                        // Keep the AFC command receiver alive if a dependency panics inside
+                        // a transfer. Each transfer opens its own AFC sessions.
+                        let provider = provider.clone();
+                        let mode = mode.clone();
+                        let progress = gui_sender_afc.clone();
+                        let result = tokio::spawn(async move {
+                            turbo::run(&provider, &mode, jobs, options, &progress).await
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(format!(
+                                "Transfer interrupted ({e}); reconnect and retry to resume."
+                            )
+                            .into())
+                        });
+                        let _ = gui_sender_afc.send(GuiCommands::Afc(
+                            GuiAfcCommands::OperationStatus(result.map_err(|e| e.to_string())),
+                        ));
                     }
                 }
                 AfcCommands::CreateDirectory(path) => {
@@ -276,66 +256,8 @@ fn main() {
                     }
                 }
                 AfcCommands::Disconnect => {
-                    for t in transfers.drain(..) {
-                        t.abort();
-                    }
                     afc_client = None;
                     connection = None;
-                }
-
-                AfcCommands::DownloadDirectory(remote_dir_path, local_dir_path) => {
-                    if let Some((provider, afc_mode)) = &connection {
-                        let label = format!(
-                            "Downloading {}",
-                            Path::new(&remote_dir_path)
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                        );
-                        let job = TransferJob::Download(remote_dir_path, local_dir_path);
-                        transfers.retain(|t| !t.is_finished());
-                        transfers.push(
-                            tokio::spawn(run_folder_transfer(
-                                provider.clone(),
-                                afc_mode.clone(),
-                                job,
-                                label,
-                                false,
-                                gui_sender_afc.clone(),
-                            ))
-                            .abort_handle(),
-                        );
-                    } else {
-                        // Should not happen if DownloadDirectory is only sent when connected
-                        error!("Received DownloadDirectory command while not connected.");
-                    }
-                }
-
-                AfcCommands::UploadDirectory(local_dir_path, remote_dir_path) => {
-                    if let Some((provider, afc_mode)) = &connection {
-                        let label = format!(
-                            "Uploading {}",
-                            local_dir_path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                        );
-                        let job = TransferJob::UploadDir(local_dir_path, remote_dir_path);
-                        transfers.retain(|t| !t.is_finished());
-                        transfers.push(
-                            tokio::spawn(run_folder_transfer(
-                                provider.clone(),
-                                afc_mode.clone(),
-                                job,
-                                label,
-                                true,
-                                gui_sender_afc.clone(),
-                            ))
-                            .abort_handle(),
-                        );
-                    } else {
-                        error!("Received UploadDirectory command while not connected.");
-                    }
                 }
             }
         }
@@ -414,9 +336,10 @@ fn main() {
     }
 
     eframe::run_native(
-        &format!("AFC Finder v{}", env!("CARGO_PKG_VERSION")),
+        &format!("AFC Finder Turbo v{}", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(|c| {
+            install_fonts(&c.egui_ctx);
             let ctx = c.egui_ctx.clone();
             rt.spawn(async move {
                 loop {
@@ -429,8 +352,6 @@ fn main() {
     )
     .unwrap();
 }
-
-const TRANSFER_CONNECTIONS: usize = 32;
 
 type TransferError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -458,281 +379,12 @@ async fn connect_afc(
     }
 }
 
-async fn download_file(
-    client: &mut AfcClient,
-    remote_path: &str,
-    local_path: &Path,
-    mut on_progress: impl FnMut(usize),
-) -> Result<(), TransferError> {
-    let mut remote_file =
-        tokio::io::BufReader::new(client.open(remote_path, AfcFopenMode::RdOnly).await?);
-
-    let mut local_file = tokio::io::BufWriter::new(
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(local_path)
-            .await?,
-    );
-
-    // 64KB buffer
-    let mut buf = [0u8; 64 * 1024];
-    let mut transferred: usize = 0;
-
-    loop {
-        let n = remote_file.read(&mut buf).await?;
-
-        if n == 0 {
-            break;
-        }
-
-        local_file.write_all(&buf[..n]).await?;
-        transferred += n;
-        on_progress(transferred);
-    }
-
-    local_file.flush().await?;
-    remote_file.into_inner().close().await?;
-
-    Ok(())
-}
-
-async fn upload_file(
-    client: &mut AfcClient,
-    local_path: &Path,
-    remote_path: &str,
-    mut on_progress: impl FnMut(usize),
-) -> Result<(), TransferError> {
-    let mut local_file = tokio::io::BufReader::new(
-        tokio::fs::OpenOptions::new()
-            .read(true)
-            .open(local_path)
-            .await?,
-    );
-    let mut remote_file =
-        tokio::io::BufWriter::new(client.open(remote_path, AfcFopenMode::Wr).await?);
-
-    // 64KB buffer
-    let mut buf = [0u8; 64 * 1024];
-    let mut transferred: usize = 0;
-
-    loop {
-        let n = local_file.read(&mut buf).await?;
-
-        if n == 0 {
-            break;
-        }
-
-        remote_file.write_all(&buf[..n]).await?;
-        transferred += n;
-        on_progress(transferred);
-    }
-
-    remote_file.flush().await?;
-    remote_file.into_inner().close().await?;
-
-    Ok(())
-}
-
-enum TransferJob {
-    /// Remote path (file or directory) to local path
-    Download(String, PathBuf),
-    UploadDir(PathBuf, String),
-    UploadFile(PathBuf, String),
-}
-
-/// Work queue shared by the transfer workers. Directory jobs push their
-/// children back onto the queue, so the tree is walked in parallel too.
-struct TransferQueue {
-    jobs: std::sync::Mutex<VecDeque<TransferJob>>,
-    /// Jobs queued or in progress
-    pending: AtomicUsize,
-    /// Jobs ever queued
-    total: AtomicUsize,
-    failed: AtomicUsize,
-    notify: Notify,
-}
-
-impl TransferQueue {
-    fn new() -> Self {
-        Self {
-            jobs: std::sync::Mutex::new(VecDeque::new()),
-            pending: AtomicUsize::new(0),
-            total: AtomicUsize::new(0),
-            failed: AtomicUsize::new(0),
-            notify: Notify::new(),
-        }
-    }
-
-    fn push(&self, job: TransferJob) {
-        self.pending.fetch_add(1, Ordering::SeqCst);
-        self.total.fetch_add(1, Ordering::SeqCst);
-        self.jobs.lock().unwrap().push_back(job);
-        self.notify.notify_waiters();
-    }
-
-    /// Returns None once the queue is empty and no job can add more work
-    async fn next(&self) -> Option<TransferJob> {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            let job = self.jobs.lock().unwrap().pop_front();
-            if job.is_some() {
-                return job;
-            }
-            if self.pending.load(Ordering::SeqCst) == 0 {
-                return None;
-            }
-            notified.await;
-        }
-    }
-
-    fn finish(&self) {
-        if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.notify.notify_waiters();
-        }
-    }
-
-    /// (done, total)
-    fn progress(&self) -> (usize, usize) {
-        let total = self.total.load(Ordering::SeqCst);
-        (total - self.pending.load(Ordering::SeqCst), total)
-    }
-}
-
-async fn run_transfer_job(
-    client: &mut AfcClient,
-    job: &TransferJob,
-    queue: &TransferQueue,
-) -> Result<(), TransferError> {
-    match job {
-        TransferJob::Download(remote_path, local_path) => {
-            let info = client.get_file_info(remote_path).await?;
-            if info.st_ifmt == "S_IFDIR" {
-                tokio::fs::create_dir_all(local_path).await?;
-                for item_name in client.list_dir(remote_path).await? {
-                    if item_name == "." || item_name == ".." {
-                        continue;
-                    }
-                    queue.push(TransferJob::Download(
-                        format!("{remote_path}/{item_name}"),
-                        local_path.join(&item_name),
-                    ));
-                }
-            } else {
-                download_file(client, remote_path, local_path, |_| {}).await?;
-            }
-        }
-        TransferJob::UploadDir(local_path, remote_path) => {
-            client.mk_dir(remote_path).await?;
-            let mut dir_entries = tokio::fs::read_dir(local_path).await?;
-            while let Some(entry) = dir_entries.next_entry().await? {
-                let entry_path = entry.path();
-                let entry_name = entry.file_name();
-                let Some(entry_name) = entry_name.to_str() else {
-                    log::warn!("Skipping non-UTF-8 path {:?}", entry_path);
-                    continue;
-                };
-                let child_remote_path = format!("{remote_path}/{entry_name}");
-
-                let file_type = entry.file_type().await?;
-                if file_type.is_dir() {
-                    queue.push(TransferJob::UploadDir(entry_path, child_remote_path));
-                } else if file_type.is_file() {
-                    queue.push(TransferJob::UploadFile(entry_path, child_remote_path));
-                } else {
-                    // Skip symlinks, sockets, etc.
-                    log::warn!("Skipping unsupported file type at {:?}", entry_path);
-                }
-            }
-        }
-        TransferJob::UploadFile(local_path, remote_path) => {
-            upload_file(client, local_path, remote_path, |_| {}).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn run_folder_transfer(
-    provider: Arc<UsbmuxdProvider>,
-    afc_mode: AfcMode,
-    root: TransferJob,
-    label: String,
-    upload: bool,
-    gui_sender: UnboundedSender<GuiCommands>,
-) {
-    let clients: Vec<AfcClient> =
-        join_all((0..TRANSFER_CONNECTIONS).map(|_| connect_afc(&provider, &afc_mode)))
-            .await
-            .into_iter()
-            .filter_map(|c| {
-                c.map_err(|e| log::warn!("Failed to open extra AFC connection: {e:?}"))
-                    .ok()
-            })
-            .collect();
-
-    if clients.is_empty() {
-        let _ = gui_sender.send(GuiCommands::Afc(GuiAfcCommands::OperationStatus(Err(
-            format!("{label}: failed to open AFC connection"),
-        ))));
-        return;
-    }
-
-    let queue = TransferQueue::new();
-    queue.push(root);
-
-    join_all(clients.into_iter().map(|mut client| {
-        let queue = &queue;
-        let label = &label;
-        let gui_sender = &gui_sender;
-        async move {
-            while let Some(job) = queue.next().await {
-                if let Err(e) = run_transfer_job(&mut client, &job, queue).await {
-                    queue.failed.fetch_add(1, Ordering::SeqCst);
-                    match &job {
-                        TransferJob::Download(remote, _) => {
-                            error!("Failed to download {remote}: {e}")
-                        }
-                        TransferJob::UploadDir(local, _) | TransferJob::UploadFile(local, _) => {
-                            error!("Failed to upload {}: {e}", local.display())
-                        }
-                    }
-                }
-                queue.finish();
-
-                let (done, total) = queue.progress();
-                let _ = gui_sender.send(GuiCommands::Afc(GuiAfcCommands::FolderProgress(
-                    label.clone(),
-                    upload,
-                    done,
-                    total,
-                )));
-            }
-        }
-    }))
-    .await;
-
-    let (done, _) = queue.progress();
-    let failed = queue.failed.load(Ordering::SeqCst);
-    let msg = if failed == 0 {
-        Ok(format!("{label}: finished {done} items"))
-    } else {
-        Err(format!(
-            "{label}: {failed} of {done} items failed, see logs"
-        ))
-    };
-    let _ = gui_sender.send(GuiCommands::Afc(GuiAfcCommands::OperationStatus(msg)));
-}
-
 // Commands sent from the GUI to the backend tasks
 enum IdeviceCommands {
     GetDevices,
 }
 
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 enum AfcMode {
     #[default]
     Root,
@@ -745,12 +397,9 @@ enum AfcCommands {
     Connect(UsbmuxdDevice, AfcMode),
     Disconnect,
     ListDirectory(String),
-    DownloadFile(String, PathBuf),
-    UploadFile(PathBuf, String),
+    Transfer(Vec<Job>, Options),
     CreateDirectory(String),
     DeletePath(String),
-    DownloadDirectory(String, PathBuf),
-    UploadDirectory(PathBuf, String),
 }
 
 enum AppCommands {
@@ -770,10 +419,8 @@ enum GuiAfcCommands {
     ConnectionStatus(Result<(), String>),
     DirectoryListing(Result<Vec<AfcItem>, String>),
     OperationStatus(Result<String, String>),
-    UploadProgress(String, usize, usize),
-    DownloadProgress(String, usize, usize),
-    /// Label, is upload, items done, items discovered so far
-    FolderProgress(String, bool, usize, usize),
+    Progress(String, f32),
+    Checks(turbo::Checks),
 }
 
 // Main application state
@@ -802,8 +449,10 @@ struct AfcState {
     bundle_id_input: String,
     installed_apps: Option<Result<HashMap<String, String>, String>>,
     apps_loading: bool,
-    upload_progress: Option<(String, f32)>,
-    download_progress: Option<(String, f32)>,
+    transfer_progress: Option<f32>,
+    checks: Option<turbo::Checks>,
+    options: Options,
+    marked: BTreeSet<String>,
     sort_column: SortColumn,
     sort_direction: SortDirection,
 }
@@ -892,39 +541,12 @@ impl eframe::App for MyApp {
                     GuiAfcCommands::DirectoryListing(listing) => {
                         self.afc_state.directory_listing = Some(listing);
                         self.afc_state.selected_item = None; // Deselect on navigation
-                        self.afc_state.status_message = "Connected".to_string();
+                        self.afc_state.marked.clear();
                     }
-                    GuiAfcCommands::UploadProgress(path, current, total) => {
-                        if total > 0 {
-                            let progress = current as f32 / total as f32;
-                            self.afc_state.status_message = format!("Uploading {path}...");
-                            self.afc_state.upload_progress = Some((path, progress));
-                        }
-                    }
-                    GuiAfcCommands::DownloadProgress(path, bytes_read, total_bytes) => {
-                        if total_bytes > 0 {
-                            self.afc_state.status_message = format!("Downloading {path}...");
-                            let progress = bytes_read as f32 / total_bytes as f32;
-                            self.afc_state.download_progress = Some((path, progress));
-
-                            // Ensure upload progress is cleared if a download starts
-                            self.afc_state.upload_progress = None;
-                        }
-                    }
-                    GuiAfcCommands::FolderProgress(label, upload, done, total) => {
-                        let progress = if total > 0 {
-                            done as f32 / total as f32
-                        } else {
-                            0.0
-                        };
-                        self.afc_state.status_message = format!("{label}... {done}/{total} items");
-                        if upload {
-                            self.afc_state.upload_progress = Some((label, progress));
-                            self.afc_state.download_progress = None;
-                        } else {
-                            self.afc_state.download_progress = Some((label, progress));
-                            self.afc_state.upload_progress = None;
-                        }
+                    GuiAfcCommands::Checks(checks) => self.afc_state.checks = Some(checks),
+                    GuiAfcCommands::Progress(label, fraction) => {
+                        self.afc_state.status_message = label;
+                        self.afc_state.transfer_progress = Some(fraction);
                     }
                     GuiAfcCommands::OperationStatus(result) => {
                         match result {
@@ -932,8 +554,8 @@ impl eframe::App for MyApp {
                             Err(e) => self.afc_state.status_message = format!("Error: {}", e),
                         }
                         // Clear both upload and download progress
-                        self.afc_state.upload_progress = None;
-                        self.afc_state.download_progress = None;
+                        self.afc_state.transfer_progress = None;
+                        self.afc_state.checks = None;
 
                         // Refresh directory listing (existing logic)
                         self.afc_sender
@@ -948,7 +570,7 @@ impl eframe::App for MyApp {
 
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("AFC Finder");
+                ui.heading("AFC Finder Turbo");
                 ui.separator();
                 if let Some(devs) = &self.devices {
                     ComboBox::from_label("Device")
@@ -987,9 +609,41 @@ impl eframe::App for MyApp {
             egui::Window::new("Logs")
                 .open(&mut self.show_logs)
                 .show(ctx, |ui| {
+                    ui.collapsing("字体许可 · Noto Sans CJK SC", |ui| {
+                        ui.label(include_str!("../assets/fonts/OFL.txt"));
+                    });
                     egui_logger::logger_ui().show(ui);
                 });
         }
+
+        egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
+            ui.label(&self.afc_state.status_message);
+            if let Some(fraction) = self.afc_state.transfer_progress {
+                ui.add(
+                    egui::ProgressBar::new(fraction).text(format!("传输 {:.1}%", fraction * 100.0)),
+                );
+            }
+            if let Some((pass, others)) = self.afc_state.checks.as_ref().and_then(|c| c.current()) {
+                let done = pass.bytes();
+                let fraction = if pass.total == 0 {
+                    1.0
+                } else {
+                    (done as f64 / pass.total as f64).clamp(0.0, 1.0) as f32
+                };
+                let more = if others > 0 {
+                    format!("（另有 {others} 项）")
+                } else {
+                    String::new()
+                };
+                ui.label(format!("SHA-256 · {} · {}{more}", pass.phase, pass.name));
+                ui.add(egui::ProgressBar::new(fraction).text(format!(
+                    "{:.1}%   {} / {}",
+                    fraction * 100.0,
+                    format_size(done as usize),
+                    format_size(pass.total as usize)
+                )));
+            }
+        });
 
         if !self.selected_device.is_empty() && !self.afc_state.is_connected {
             self.render_connection_ui(ctx);
@@ -998,22 +652,6 @@ impl eframe::App for MyApp {
         } else {
             self.render_default_ui(ctx);
         }
-
-        egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
-            if let Some((_path, progress)) = &self.afc_state.upload_progress {
-                ui.horizontal(|ui| {
-                    ui.label(&self.afc_state.status_message); // Show status (e.g., Uploading...)
-                    ui.add(egui::ProgressBar::new(*progress).show_percentage());
-                });
-            } else if let Some((_path, progress)) = &self.afc_state.download_progress {
-                ui.horizontal(|ui| {
-                    ui.label(&self.afc_state.status_message); // Show status (e.g., Downloading...)
-                    ui.add(egui::ProgressBar::new(*progress).show_percentage());
-                });
-            } else {
-                ui.label(&self.afc_state.status_message); // Show normal status message
-            }
-        });
     }
 }
 
@@ -1254,19 +892,37 @@ impl MyApp {
             });
             ui.separator();
 
-            // Action Buttons
-            ui.horizontal(|ui| {
-                if ui.button("Upload File...").clicked()
-                    && let Some(path) = FileDialog::new().pick_file()
-                {
-                    let remote_path = format!(
-                        "{}/{}",
-                        self.afc_state.current_path,
-                        path.file_name().unwrap().to_str().expect("non utf8")
-                    );
-                    self.afc_sender
-                        .send(AfcCommands::UploadFile(path, remote_path))
-                        .unwrap();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Upload to");
+                ui.radio_value(&mut self.afc_state.options.private_upload, false, "Current folder")
+                    .on_hover_text("Keep the original name here. Avoid other apps writing the same name during upload.");
+                ui.radio_value(&mut self.afc_state.options.private_upload, true, "New private folder");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("AFC connections");
+                for n in [1, 2, 4, 8, 16] { ui.selectable_value(&mut self.afc_state.options.lanes, n, n.to_string()); }
+                ui.label("Block");
+                for (n, label) in [(65536, "64 KiB"), (262144, "256 KiB"), (1048576, "1 MiB"), (4194304, "4 MiB")] {
+                    ui.selectable_value(&mut self.afc_state.options.block, n, label);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Upload Files...").clicked() && let Some(paths) = FileDialog::new().pick_files() {
+                    let jobs = paths.into_iter().map(|p| Job::Upload(p, self.afc_state.current_path.clone())).collect();
+                    let _ = self.afc_sender.send(AfcCommands::Transfer(jobs, self.afc_state.options));
+                }
+                if !self.afc_state.marked.is_empty() && ui.button(format!("Download checked ({})", self.afc_state.marked.len())).clicked()
+                    && let Some(dir) = FileDialog::new().pick_folder() {
+                    let jobs = self.afc_state.marked.iter().map(|name| Job::Download(format!("{}/{}", self.afc_state.current_path,name), dir.join(name))).collect();
+                    let _ = self.afc_sender.send(AfcCommands::Transfer(jobs,self.afc_state.options));
+                }
+                if !self.afc_state.marked.is_empty() && ui.button("Exchange files...").on_hover_text("Upload local files and download checked device items in one pool").clicked()
+                    && let Some(paths)=FileDialog::new().set_title("Choose files to upload").pick_files()
+                    && let Some(dir)=FileDialog::new().set_title("Download checked items into").pick_folder() {
+                    let base=&self.afc_state.current_path;
+                    let mut jobs:Vec<_>=paths.into_iter().map(|p|Job::Upload(p,base.clone())).collect();
+                    jobs.extend(self.afc_state.marked.iter().map(|name|Job::Download(format!("{base}/{name}"),dir.join(name))));
+                    let _=self.afc_sender.send(AfcCommands::Transfer(jobs,self.afc_state.options));
                 }
 
                 if ui.button("Upload Folder...").clicked()
@@ -1274,31 +930,7 @@ impl MyApp {
                         .set_title("Select Folder to Upload")
                         .pick_folder()
                 {
-                    if let Some(folder_name) = local_folder_path.file_name() {
-                        let remote_target_dir = format!(
-                            "{}/{}",
-                            self.afc_state.current_path,
-                            folder_name.to_str().expect("non utf8")
-                        );
-
-                        self.afc_state.status_message = format!(
-                            "Starting upload of folder {}...",
-                            folder_name.to_string_lossy()
-                        );
-                        self.afc_sender
-                            .send(AfcCommands::UploadDirectory(
-                                local_folder_path, // Source local dir
-                                remote_target_dir, // Target remote dir path
-                            ))
-                            .unwrap();
-                    } else {
-                        self.afc_state.status_message =
-                            "Error: Could not get folder name.".to_string();
-                        error!(
-                            "Failed to get file_name from picked folder: {:?}",
-                            local_folder_path
-                        );
-                    }
+                    let _ = self.afc_sender.send(AfcCommands::Transfer(vec![Job::Upload(local_folder_path, self.afc_state.current_path.clone())], self.afc_state.options));
                 }
 
                 if ui.button("New Folder...").clicked() {
@@ -1342,10 +974,7 @@ impl MyApp {
                                     self.afc_state.status_message =
                                         format!("Starting download of folder {}...", item.name);
                                     self.afc_sender
-                                        .send(AfcCommands::DownloadDirectory(
-                                            remote_path,
-                                            final_local_path, // Path where the folder itself will be created
-                                        ))
+                                        .send(AfcCommands::Transfer(vec![Job::Download(remote_path, final_local_path)], self.afc_state.options))
                                         .unwrap();
                                 }
                             } else {
@@ -1357,10 +986,7 @@ impl MyApp {
                                     self.afc_state.status_message =
                                         format!("Starting download of file {}...", item.name);
                                     self.afc_sender
-                                        .send(AfcCommands::DownloadFile(
-                                            remote_path,
-                                            local_save_path,
-                                        ))
+                                        .send(AfcCommands::Transfer(vec![Job::Download(remote_path, local_save_path)], self.afc_state.options))
                                         .unwrap();
                                 }
                             }
@@ -1394,9 +1020,10 @@ impl MyApp {
             ui.separator();
 
             egui::Grid::new("directory_header")
-                .num_columns(3)
+                .num_columns(4)
                 .striped(false) // No stripes for header
                 .show(ui, |ui| {
+                    ui.label("Pick");
                     // Clickable Header: Name
                     if ui.button("Name").clicked() {
                         if self.afc_state.sort_column == SortColumn::Name {
@@ -1461,7 +1088,7 @@ impl MyApp {
 
                         // Display using Grid
                         egui::Grid::new("directory_listing_grid")
-                            .num_columns(3)
+                            .num_columns(4)
                             .striped(true) // Enable stripes for items
                             .show(ui, |ui| {
                                 for afc_item in items {
@@ -1471,6 +1098,10 @@ impl MyApp {
                                     let label_text = format!("{} {}", icon, item_name);
 
                                     // Create a selectable label for the name column
+                                    let mut checked = self.afc_state.marked.contains(item_name);
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        if checked { self.afc_state.marked.insert(item_name.clone()); } else { self.afc_state.marked.remove(item_name); }
+                                    }
                                     let name_label = egui::Button::selectable(
                                         self.afc_state.selected_item.as_deref() == Some(item_name),
                                         label_text,
@@ -1527,3 +1158,6 @@ impl MyApp {
         });
     }
 }
+
+#[cfg(test)]
+mod tests;
